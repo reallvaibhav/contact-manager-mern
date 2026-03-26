@@ -1,11 +1,9 @@
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const path = require('path');
 const dotenv = require('dotenv');
-const User = require('./models/User');
 const bcrypt = require('bcryptjs');
+const User = require('./models/User');
 
 dotenv.config();
 
@@ -13,51 +11,77 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Routes
+// Load Routes
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/contacts', require('./routes/contacts'));
 
-// Serve frontend in production
-if (process.env.NODE_ENV === 'production' || process.env.SERVE_FRONTEND === 'true') {
-  app.use(express.static(path.join(__dirname, '../frontend/dist')));
-  app.get('*', (req, res) => {
-    res.sendFile(path.join(__dirname, '../frontend/dist', 'index.html'));
-  });
-}
+// Root endpoint for API checking
+app.get('/api', (req, res) => {
+  res.json({ msg: 'Contact Manager API is running' });
+});
 
-const PORT = process.env.PORT || 5000;
+// Database Connection Logic (Optimized for Serverless)
+let isConnected;
 
-const startServer = async () => {
+const connectToDatabase = async () => {
+  if (isConnected) {
+    console.log('Using existing database connection');
+    return;
+  }
   try {
-    let mongoUri = process.env.MONGO_URI;
+    const mongoUri = process.env.MONGO_URI;
     
-    // If no real MongoDB URI provided, use in-memory server
+    // For Vercel Serverless functions, a real MONGO_URI is required!
     if (!mongoUri) {
-      console.log('No MONGO_URI found, starting mongodb-memory-server...');
-      const mongoServer = await MongoMemoryServer.create();
-      mongoUri = mongoServer.getUri();
-      console.log(`In-memory MongoDB started at: ${mongoUri}`);
+      console.warn('WARNING: No MONGO_URI found! In a production serverless environment like Vercel, mongodb-memory-server will not work. Please add MONGO_URI to your Vercel Environment Variables.');
+      
+      // Fallback to memory server ONLY if not in Vercel environment
+      if (!process.env.VERCEL) {
+        const { MongoMemoryServer } = require('mongodb-memory-server');
+        const mongoServer = await MongoMemoryServer.create();
+        const fallbackUri = mongoServer.getUri();
+        console.log(`Fallback In-memory MongoDB started at: ${fallbackUri}`);
+        const db = await mongoose.connect(fallbackUri);
+        isConnected = db.connections[0].readyState;
+      } else {
+         throw new Error("Missing MONGO_URI environment variable");
+      }
+    } else {
+      const db = await mongoose.connect(mongoUri);
+      isConnected = db.connections[0].readyState;
+      console.log('MongoDB connected');
     }
 
-    await mongoose.connect(mongoUri);
-    console.log('MongoDB connected');
-    
     // Seed Demo User
     const existingDemo = await User.findOne({ email: 'demo@example.com' });
     if (!existingDemo) {
       const salt = await bcrypt.genSalt(10);
       const hashedPassword = await bcrypt.hash('password123', salt);
       await User.create({ email: 'demo@example.com', password: hashedPassword });
-      console.log('Demo user seeded: demo@example.com / password123');
     }
-
-    app.listen(PORT, () => {
-      console.log(`Server started on port ${PORT}`);
-    });
   } catch (err) {
-    console.error('Failed to start server', err);
-    process.exit(1);
+    console.error('Failed to connect to database', err);
+    throw err;
   }
 };
 
-startServer();
+// Global Middleware to ensure DB connection before handling requests in serverless
+app.use(async (req, res, next) => {
+  try {
+    await connectToDatabase();
+    next();
+  } catch (error) {
+    res.status(500).json({ error: 'Database Connection Failed' });
+  }
+});
+
+// For local development
+if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
+  const PORT = process.env.PORT || 5000;
+  connectToDatabase().then(() => {
+    app.listen(PORT, () => console.log(`Server started on port ${PORT}`));
+  });
+}
+
+// Export the Express API for Vercel Serverless Functions
+module.exports = app;
